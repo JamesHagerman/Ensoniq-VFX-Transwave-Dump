@@ -1,3 +1,7 @@
 *.bin
 main
-
+transwaves
+transwaves.exe
+out/
+vfx-v210b/
+vfx-v210b.zip
