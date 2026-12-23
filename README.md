@@ -1,6 +1,7 @@
 # Ensoniq VFX Transwave dumper
 
-Extracts the transwaves from the Ensoniq VFX directly from its ROM dumps. No
+Extracts the transwaves and samples from the Ensoniq VFX directly from its ROM
+dumps. No
 emulator or audio recording is involved: the OS ROM says where each wave is and
 how it is played, and the wave ROMs hold the samples.
 
@@ -19,7 +20,7 @@ The table addresses are specific to this OS version, so others will not work.
 ## Usage
 
     gcc -O2 -Wall -o transwaves transwaves.c -lm
-    ./transwaves                    # writes out/native/ and out/2048/
+    ./transwaves                    # writes out/native/, out/2048/ and out/samples/
     ./transwaves -s 256 -n 64       # 64 frames of 256 samples
     ./transwaves -z                 # every key zone, not just the lowest
     ./transwaves -l                 # list all 109 waves and their key zones
@@ -30,6 +31,15 @@ The table addresses are specific to this OS version, so others will not work.
   band-limited (Fourier) interpolation. The level is only reduced, for the whole
   table at once, if a peak would otherwise clip. The files carry a `clm ` chunk
   giving the frame size.
+
+- `out/samples/NAME.sfz`: each of the other 92 waves as an SFZ instrument, with
+  one WAV per key zone holding the exact ROM samples. Key zones, start points,
+  loops and tuning are the ones the OS uses. The WAVs also carry the root note
+  and loop in a `smpl` chunk.
+
+A few loops have a fractional length, which SFZ cannot express. There the loop is
+rounded to the nearest sample, which can put a short loop a few cents out. The
+`smpl` chunk keeps the fraction. ALL-WAVES is the whole wave memory as one loop.
 
 `main.c` is the original experiment and is not used.
 
@@ -59,6 +69,24 @@ transwave, and the routine at `C07B8A` sets the loop for position 0-127:
   field. The same shift is added to the pitch, so the harmonics move while the
   fundamental does not.
 
+## How the VFX plays the other waves
+
+The same records are used, without flag bit 7. The first zone whose highest key is
+at or above the note is chosen (`C0AEDA`). The flags index the table at `C12CC4`,
+which gives the OTIS control byte (`C0B1C8`):
+
+| Flags | Control | Playback |
+|-------|---------|----------|
+| 0 | `03` | one-shot |
+| 1, 2 | `0B` | forward loop |
+| 3 | `1B` | ping-pong loop |
+
+A sample plays at its original rate, 29762 Hz, when `note * 256 + tuning` is 0
+(`C07CE0`).
+
+Not exported: the start offset, reverse and MULTI-WAVE options, which are program
+parameters and not part of a wave.
+
 ## Sample format
 
 Samples are 12 bit: 8 bits from U14 (addresses `00000-7FFFF`) or U15
@@ -82,9 +110,9 @@ The schematic would confirm the nibble wiring.
 ## Tests
 
 - `python3 tests/check_nibbles.py`: the nibble mapping. Standard library only.
-- `python3 tests/verify_against_os.py`: runs the real OS routine in a 68000
-  emulator for every transwave, key zone and position, and compares the loop
-  registers with `./transwaves -t`. Needs `pip install unicorn`.
+- `python3 tests/verify_against_os.py`: runs the real OS code in a 68000 emulator.
+  Compares the loop registers for every transwave, key zone and position, and the
+  key zone and registers for every other wave and key. Needs `pip install unicorn`.
 
 # Original notes
 

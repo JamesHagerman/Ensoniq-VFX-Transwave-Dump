@@ -1,5 +1,5 @@
 /*
- * transwaves - extract the Ensoniq VFX transwaves directly from the ROM dumps.
+ * transwaves - extract the Ensoniq VFX transwaves and samples directly from the ROM dumps.
  *
  * The wave ROMs only hold samples. Where each wave lives, and how a transwave
  * is stepped through, is defined by tables and code in the OS ROM, so this
@@ -24,6 +24,7 @@
 #define INDEX_TABLE  0xC14A4Au /* wave number -> offset from RECORD_BASE */
 #define RECORD_BASE  0xC12CECu
 #define EXP_TABLE    0xC163F4u /* one octave of 2^x, 768 words, unity = 0x400 */
+#define LOOP_MODES   0xC12CC4u /* flags -> OTIS control byte */
 #define WAVE_COUNT   109       /* the index table has a further, unnamed entry */
 #define RECORD_SIZE  14
 #define SAMPLE_RATE  29762     /* 10 MHz / (16 * 21 voices) */
@@ -161,16 +162,36 @@ static void resample(uint32_t start, uint32_t end, double *out, int size) {
 
 static void put(FILE *f, uint32_t v, int bytes) { while (bytes--) { fputc(v & 0xFF, f); v >>= 8; } }
 
-static void write_wav(const char *path, const int16_t *data, size_t n, int frame) {
+/* Root note and loop for a sampler, in samples from the start of the file. */
+typedef enum { ONE_SHOT, FORWARD, PING_PONG } loop_mode_t;
+typedef struct {
+    loop_mode_t mode;
+    int root, root_frac;    /* MIDI note and 1/256 semitone above it */
+    uint32_t start, last;   /* last is inclusive */
+    uint32_t frac;          /* 1/512 sample beyond last */
+} sampler_t;
+
+static void write_wav(const char *path, const int16_t *data, size_t n, int frame, const sampler_t *smp) {
+    int loops = smp && smp->mode != ONE_SHOT, smpl = smp ? 36 + 24 * loops : 0;
     char clm[49];
     int has_clm = frame == 2048; /* lets Serum-compatible synths find the frame size */
     snprintf(clm, sizeof clm, "%-48s", "<!>2048 00000000 wavetable");
     FILE *f = fopen(path, "wb");
     if (!f) die(path);
-    fwrite("RIFF", 1, 4, f); put(f, 36 + 2 * n + (has_clm ? 56 : 0), 4);
+    fwrite("RIFF", 1, 4, f); put(f, 36 + 2 * n + (has_clm ? 56 : 0) + (smp ? 8 + smpl : 0), 4);
     fwrite("WAVEfmt ", 1, 8, f); put(f, 16, 4); put(f, 1, 2); put(f, 1, 2);
     put(f, SAMPLE_RATE, 4); put(f, SAMPLE_RATE * 2, 4); put(f, 2, 2); put(f, 16, 2);
     if (has_clm) { fwrite("clm ", 1, 4, f); put(f, 48, 4); fwrite(clm, 1, 48, f); }
+    if (smp) {
+        fwrite("smpl", 1, 4, f); put(f, smpl, 4);
+        put(f, 0, 4); put(f, 0, 4); put(f, 33600, 4); /* ns per sample */
+        put(f, smp->root, 4); put(f, (uint32_t)smp->root_frac << 24, 4);
+        put(f, 0, 4); put(f, 0, 4); put(f, loops, 4); put(f, 0, 4);
+        if (loops) {
+            put(f, 0, 4); put(f, smp->mode == PING_PONG, 4);
+            put(f, smp->start, 4); put(f, smp->last, 4); put(f, smp->frac << 23, 4); put(f, 0, 4);
+        }
+    }
     fwrite("data", 1, 4, f); put(f, 2 * n, 4);
     for (size_t i = 0; i < n; i++) put(f, (uint16_t)data[i], 2);
     if (fclose(f)) die(path);
@@ -198,7 +219,7 @@ static void export_zone(const record_t *r, const char *dir, const char *label, i
         if (!raw) die("malloc");
         for (int i = 0; i < stored * cycle; i++) raw[i] = sample(((s & ADDR_MASK) >> 9) + i);
         snprintf(path, sizeof path, "%s/native/%s_%d.wav", dir, label, cycle);
-        write_wav(path, raw, (size_t)stored * cycle, cycle);
+        write_wav(path, raw, (size_t)stored * cycle, cycle, NULL);
         free(raw);
     }
 
@@ -216,21 +237,69 @@ static void export_zone(const record_t *r, const char *dir, const char *label, i
     double gain = peak > 32767 ? 32767 / peak : 1; /* one gain for the table, only if it would clip */
     for (int i = 0; i < frames * size; i++) pcm[i] = (int16_t)lrint(buf[i] * gain);
     snprintf(path, sizeof path, "%s/%d/%s.wav", dir, size, label);
-    write_wav(path, pcm, (size_t)frames * size, size);
+    write_wav(path, pcm, (size_t)frames * size, size, NULL);
     printf("%-14s %-7s %3d frames", label, kind_of(r) == INDEXED ? "indexed" : "swept", frames);
     if (gain < 1) printf("  (scaled %.2f dB to avoid clipping)", 20 * log10(gain));
     putchar('\n');
     free(buf); free(pcm);
 }
 
+/* OTIS control byte for an ordinary wave: bit 3 loops, bit 4 makes it ping-pong. */
+static uint8_t control_of(const record_t *r) { return os_rom[LOOP_MODES - OS_BASE + (r->loop & 0xFF)]; }
+
+/* One WAV per key zone, exact samples, plus an SFZ instrument mapping them. */
+static void export_samples(const char *dir, const char *name, const record_t *z, int n) {
+    char path[1024], base[10];
+    strcpy(base, name);
+    for (char *c = base; *c; c++) if (*c == ' ') *c = '_';
+    snprintf(path, sizeof path, "%s/samples/%s.sfz", dir, base);
+    FILE *sfz = fopen(path, "w");
+    if (!sfz) die(path);
+    fprintf(sfz, "// Ensoniq VFX %s\n", name);
+    for (int i = 0, low = 0; i < n; low = z[i++].top_key + 1) {
+        uint8_t control = control_of(&z[i]);
+        sampler_t smp = { control & 0x10 ? PING_PONG : control & 8 ? FORWARD : ONE_SHOT, 0, 0, 0, 0, 0 };
+        uint32_t start = (z[i].start & ADDR_MASK) >> 9, loop = (z[i].loop & ADDR_MASK) >> 9;
+        uint32_t end = z[i].end & ADDR_MASK & ~0x1Fu; /* the loop end register has 4 fraction bits */
+        /* some zones start inside their loop, so the file may begin before the start point */
+        uint32_t first = smp.mode != ONE_SHOT && loop < start ? loop : start;
+        uint32_t count = ((end + 0x1FF) >> 9) + 1 - first; /* include the end point */
+
+        /* the pitch is unity at note * 256 + tuning = 0 (C07CE0) */
+        smp.root = -z[i].tuning >> 8;
+        smp.root_frac = -z[i].tuning & 0xFF;
+        smp.start = loop - first;
+        smp.last = (end >> 9) - first - (smp.mode == FORWARD);
+        smp.frac = end & 0x1FF;
+
+        int16_t *pcm = malloc(sizeof *pcm * count);
+        if (!pcm) die("malloc");
+        for (uint32_t j = 0; j < count; j++) pcm[j] = sample(first + j);
+        snprintf(path, sizeof path, "%s/samples/%s_z%02d.wav", dir, base, i);
+        write_wav(path, pcm, count, 0, &smp);
+        free(pcm);
+
+        fprintf(sfz, "<region> sample=%s_z%02d.wav lokey=%d hikey=%d pitch_keycenter=%d tune=%d",
+                base, i, low, z[i].top_key, smp.root, -((smp.root_frac * 100 + 128) >> 8));
+        if (start > first) fprintf(sfz, " offset=%u", (unsigned)(start - first));
+        if (smp.mode == ONE_SHOT) fprintf(sfz, " loop_mode=no_loop\n");
+        else /* SFZ has no fractional loops, so use the nearest sample */
+            fprintf(sfz, " loop_mode=loop_continuous loop_type=%s loop_start=%u loop_end=%u\n",
+                    smp.mode == PING_PONG ? "alternate" : "forward",
+                    (unsigned)smp.start, (unsigned)(smp.last + (smp.frac >= 256)));
+    }
+    if (fclose(sfz)) die(path);
+}
+
 static void usage(void) {
     fprintf(stderr,
-        "usage: transwaves [-r romdir] [-o outdir] [-s size] [-n frames] [-z] [-l | -t]\n"
+        "usage: transwaves [-r romdir] [-o outdir] [-s size] [-n frames] [-z] [-l | -t | -k]\n"
         "  -s size    samples per frame in the resampled tables (default 2048)\n"
         "  -n frames  force this many frames per table (default: as stored, 128 if swept)\n"
         "  -z         export every key zone, not just the lowest\n"
         "  -l         list all waves in the OS and exit\n"
-        "  -t         print the loop registers for every transwave position and exit\n");
+        "  -t         print the loop registers for every transwave position and exit\n"
+        "  -k         print the start, loop, end and control byte for every wave and key and exit\n");
     exit(EXIT_FAILURE);
 }
 
@@ -239,13 +308,13 @@ int main(int argc, char *argv[]) {
     int size = 2048, frames = 0, all_zones = 0, mode = 0, opt;
     char os_dir[1024], path[1024], name[10], label[32];
 
-    while ((opt = getopt(argc, argv, "r:o:s:n:zlt")) != -1) switch (opt) {
+    while ((opt = getopt(argc, argv, "r:o:s:n:zltk")) != -1) switch (opt) {
         case 'r': roms = optarg; break;
         case 'o': out = optarg; break;
         case 's': size = atoi(optarg); if (size < 16 || size > MAX_FRAME) usage(); break;
         case 'n': frames = atoi(optarg); if (frames < 1 || frames > 1024) usage(); break;
         case 'z': all_zones = 1; break;
-        case 'l': case 't': mode = opt; break;
+        case 'l': case 't': case 'k': mode = opt; break;
         default: usage();
     }
     if (optind != argc) usage();
@@ -261,11 +330,21 @@ int main(int argc, char *argv[]) {
         make_dir(out);
         snprintf(path, sizeof path, "%s/native", out); make_dir(path);
         snprintf(path, sizeof path, "%s/%d", out, size); make_dir(path);
+        snprintf(path, sizeof path, "%s/samples", out); make_dir(path);
     }
+    int sampled = 0;
     for (int w = 0; w < WAVE_COUNT; w++) {
         record_t z[32];
         int n = read_zones(w, z, 32);
         wave_name(w, name);
+        if (kind_of(&z[0]) == NOT_TRANSWAVE) {
+            if (!mode) { export_samples(out, name, z, n); sampled++; }
+            for (int key = 0, i = 0; mode == 'k' && key < 128; key++) {
+                if (key > z[i].top_key) i++;
+                printf("%d %d %08x %08x %08x %02x\n", w, key, z[i].start & ~0x1FFu, z[i].loop, z[i].end, control_of(&z[i]));
+            }
+            if (mode != 'l') continue;
+        }
         for (int i = 0; i < n; i++) {
             kind_t k = kind_of(&z[i]);
             if (mode == 'l') {
@@ -277,12 +356,13 @@ int main(int argc, char *argv[]) {
                     loop_at(&z[i], p, &s, &e);
                     printf("%d %d %d %08x %08x\n", w, i, p, s, e);
                 }
-            } else if (k != NOT_TRANSWAVE && (i == 0 || all_zones)) {
+            } else if (!mode && k != NOT_TRANSWAVE && (i == 0 || all_zones)) {
                 if (all_zones && n > 1) snprintf(label, sizeof label, "%s_z%02d", name, i);
                 else snprintf(label, sizeof label, "%s", name);
                 export_zone(&z[i], out, label, size, frames);
             }
         }
     }
+    if (!mode) printf("%d sampled waves in %s/samples\n", sampled, out);
     return 0;
 }
